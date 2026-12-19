@@ -212,7 +212,7 @@ def test_today_answer_persists_next_due(tmp_path):
     }
     version = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
     conn.close()
-    assert version == 2
+    assert version == 3
     assert {"items", "attempts", "reviews", "schema_version"} <= tables
     assert {"concepts", "mentions", "concept_edges", "outline_nodes"} <= tables
     assert "learner_state" not in tables

@@ -25,8 +25,13 @@ concepts_app = typer.Typer(
     invoke_without_command=True,
 )
 outline_app = typer.Typer(help="参照系：覆盖率与缺口")
+items_app = typer.Typer(
+    help="正式题库：列表、出题、标记与隔离",
+    invoke_without_command=True,
+)
 study_app.add_typer(concepts_app, name="concepts")
 study_app.add_typer(outline_app, name="outline")
+study_app.add_typer(items_app, name="items")
 governance_app = typer.Typer(help="治理工具")
 sync_app = typer.Typer(help="同步通道预留（默认不上传，不传输内容）")
 app.add_typer(config_app, name="config")
@@ -425,7 +430,7 @@ def _study_call(kb: KnowledgeBase, fn):
 def study_today(
     as_json: bool = typer.Option(False, "--json", help="JSON 输出，不含答案"),
 ):
-    """列出今天到期的硬编码复习题。今天按 Asia/Shanghai，不是进程本地时区。"""
+    """列出今天到期的题。没有正式题时仍是 3 道硬编码题。今天按 Asia/Shanghai。"""
     kb = _kb()
     rows = _study_call(kb, lambda: kb.study.today())
     if as_json:
@@ -437,6 +442,8 @@ def study_today(
     typer.echo(f"今日到期 {len(rows)} 题")
     for row in rows:
         typer.echo(f"[{row['id']}] {row['stem']}")
+        for index, option in enumerate(row.get("options") or []):
+            typer.echo(f"    {chr(ord('A') + index)}. {option}")
         typer.echo(f"    来源: {row['source_label']}")
         typer.echo(f"    到期: {row['next_due']}")
 
@@ -469,6 +476,8 @@ def study_answer(
     )
     typer.echo(f"参考答案: {result['expected']}")
     typer.echo(f"出处: {result['source_span']}")
+    if result.get("feedback"):
+        typer.echo(f"反馈: {result['feedback']}")
 
 
 def _echo_derived(kb: KnowledgeBase) -> None:
@@ -660,6 +669,117 @@ def outline_coverage(
             typer.echo(f"  - {gap['name']}（{gap['reason']}）")
     else:
         typer.echo("缺口: 无")
+
+
+@items_app.callback(invoke_without_command=True)
+def items_list(
+    ctx: typer.Context,
+    as_json: bool = typer.Option(False, "--json", help="JSON 输出，不含路径和答案"),
+):
+    """列出默认可见的正式题。被标记的题不在这里。"""
+    if ctx.invoked_subcommand is not None:
+        return
+    kb = _kb()
+    rows = _study_call(kb, kb.study.list_items)
+    public = [
+        {
+            "id": row["id"],
+            "type": row["type"],
+            "stem": row["stem"],
+            "status": row["status"],
+            "source_label": row["source_label"],
+            "source_doc_id": row["source_doc_id"],
+            "source_chunk_id": row["source_chunk_id"],
+            "source_span": row["source_span"],
+            "options": row.get("options") or [],
+        }
+        for row in rows
+    ]
+    if as_json:
+        typer.echo(json.dumps(public, ensure_ascii=False, indent=2))
+        return
+    typer.echo(f"正式题 {len(public)} 道")
+    for row in public:
+        typer.echo(f"[{row['id']}] {row['stem']}")
+        typer.echo(f"    出处: 《{row['source_label']}》 {row['source_span']}")
+
+
+@items_app.command("generate")
+def items_generate(
+    dry_run: bool = typer.Option(False, "--dry-run", help="只统计可见文档，不出题"),
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """按已落地的概念和出处出题。打开开关不会自动做这件事。"""
+    kb = _kb()
+    result = _study_call(kb, lambda: kb.generate_items(dry_run=dry_run))
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    typer.echo(
+        f"文档 {result['documents']} 篇，默认可出题 {result['visible']} 篇"
+    )
+    if dry_run:
+        typer.echo("未写入")
+        return
+    typer.echo(f"入库 {result.get('accepted', 0)} 道，丢弃 {result.get('rejected', 0)} 道")
+
+
+@items_app.command("flag")
+def items_flag(
+    item_id: str = typer.Argument(..., help="题目 id"),
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """标记一道题。标记后进入隔离区，不再出现在默认列表和今日题目里。"""
+    kb = _kb()
+    result = _study_call(kb, lambda: kb.study.flag_item(item_id))
+    if as_json:
+        typer.echo(json.dumps({"id": result["id"], "status": result["status"]}, ensure_ascii=False))
+        return
+    typer.echo(f"已隔离 {result['id']}")
+
+
+@items_app.command("review")
+def items_review(
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """列出隔离区里的题。"""
+    kb = _kb()
+    rows = _study_call(kb, kb.study.list_quarantined_items)
+    public = [
+        {
+            "id": row["id"],
+            "type": row["type"],
+            "stem": row["stem"],
+            "status": row["status"],
+            "source_label": row["source_label"],
+            "source_span": row["source_span"],
+        }
+        for row in rows
+    ]
+    if as_json:
+        typer.echo(json.dumps(public, ensure_ascii=False, indent=2))
+        return
+    typer.echo(f"隔离区 {len(public)} 道")
+    for row in public:
+        typer.echo(f"[{row['id']}] {row['stem']}")
+
+
+@study_app.command("stats")
+def study_stats(
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """题目统计：曝光数、正确率、被标记率。"""
+    kb = _kb()
+    report = _study_call(kb, kb.study.item_stats)
+    if as_json:
+        typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    accuracy = "尚无作答" if report["accuracy"] is None else f"{report['accuracy']:.3f}"
+    flag_rate = "无题目" if report["flag_rate"] is None else f"{report['flag_rate']:.3f}"
+    typer.echo(f"题目 {report['items']} 道，曝光 {report['exposures']} 次")
+    typer.echo(f"正确率 {accuracy}，被标记率 {flag_rate}")
+    if report.get("paused"):
+        typer.echo("被标记率超过 10%，已暂停自动出题")
 
 
 @app.command("open")

@@ -1,7 +1,7 @@
 # 项目进度
 
-> 更新时间：2026-11-26
-> 当前状态：**v0.1.0（L1 已交付）+ P0 完成 + 原件不双写已落地 + P1 可信与治理已落地 + P2 严格模式 / 过期冲突 / 近似去重已落地 + 学习切片（硬编码 3 题的 today → answer → 下次到期）已落地 + 本机 MCP 与打开原文已落地 + 同步通道预留已落地 + L2 知识结构（概念 / 出处 / 消歧 / 概念页 / 参照系覆盖率与缺口）已落地**
+> 更新时间：2026-12-19
+> 当前状态：**v0.1.0（L1 已交付）+ P0 完成 + 原件不双写已落地 + P1 可信与治理已落地 + P2 严格模式 / 过期冲突 / 近似去重已落地 + 学习切片（硬编码 3 题的 today → answer → 下次到期）已落地 + 本机 MCP 与打开原文已落地 + 同步通道预留已落地 + L2 知识结构（概念 / 出处 / 消歧 / 概念页 / 参照系覆盖率与缺口）已落地 + S1 正式出题与判分已落地**
 > 配套：[PLAN v4](../PLAN.md) · [架构设计](./architecture.md) · [知识治理](./knowledge-governance.md)
 
 ---
@@ -86,7 +86,19 @@
 - **可见性**：隐藏、private、secret、已过期、不在默认 scope 允许列表，以及 `exclude_from_learning` 的文档，不出现在默认概念列表、概念页和参照系覆盖率里。隐藏不删已写上的 mention。命令输出不带绝对路径
 - **存储**：概念、关系、mentions、参照系在 `study.sqlite3`。不把原件全文写入 `documents.sqlite3` 或 `study.sqlite3`。源文件哈希保持不变，不自动改写或合并源笔记。向量库和 study 库不包在同一个事务里。同一 `chunk_id` + 内容哈希 + `KB_STUDY_PROMPT_VERSION`（默认 `r1`）只抽一次
 - **每篇上限**：每个切块最多 3 个概念，每篇新概念最多 7 个。已经有的概念仍可挂出处
-- **没有做**：S1 正式出题、`learner_state`、周报、托盘 / 小窗、人生时间线、移动端、完整同步传输。学习切片的 Asia/Shanghai「今天」和「未到期再答只记账」没有改。P1 的 τ、P2 的 UTC 时效钟没有改
+- **没有做**：`learner_state`、周报、托盘 / 小窗、人生时间线、移动端、完整同步传输。学习切片的 Asia/Shanghai「今天」和「未到期再答只记账」没有改。P1 的 τ、P2 的 UTC 时效钟没有改。S1 见下一节
+
+### S1 正式出题与判分（2026-12-19）
+
+- **出题**：基于已落地的 L2 概念和 mentions。三种题型：辨析单选 `mcq`、纠错判断 `fix_wrong`、简答 `short`。每题绑定一个切块里的连续原文片段，最长 180 字，不存整篇原文
+- **校验**：出处必须能在该切块里定位；答案必须能由出处片段推出。没有出处或推不出的题丢弃，不入库。题干不去复制原文整句，不用「以上都对 / 都不对」，不用双重否定
+- **去重与隔离**：题干规范化后相同，或嵌入相似度 ≥ 0.92，不再入库。`kb study items flag <id>` 把题标成 `quarantined`，默认列表、今日题目和作答都不再出现。被标记率超过 10% 时暂停自动出题
+- **判分**：单选和纠错判断精确匹配；纠错判断还要指出错误点，关键词不全时记 0.5。简答按评分点 rubric。没有学习侧模型时用规则覆盖评分点，不访问网络，也不借用问答的 `KB_LLM_API_KEY`
+- **答题**：CLI 优先。`kb study today` / `kb study answer` 仍可用。没有正式题，或 `study.items` 关闭时，today 仍是原来的 3 道硬编码题。一旦出现默认可练习的正式题，today 改为这些正式题
+- **统计**：`kb study stats` 给出曝光数、正确率、被标记率
+- **开关**：`study.enabled` 与 `study.items` 都打开才出题。打开开关不批量出历史题。`kb study items generate` 才按已有概念出题。打开之后的新入库会按该篇增量出题。关闭不删已有题目
+- **可见性**：隐藏、private、secret、已过期、不在默认 scope 允许列表，以及 `exclude_from_learning` 的文档，不出现在默认出题、题目列表和答题结果里。命令输出不带绝对路径
+- **没有做**：S2 学习者模型 / Elo、每日队列策略、周报、托盘 / 小窗、人生时间线。可选的 explain / contrast 题型和 `error_type` 没有做。学习切片的 Asia/Shanghai「今天」和「未到期再答只记账」没有改。P1 的 τ、P2 的 UTC 时效钟没有改
 
 ### 原件不双写（2026-11-04，ADR 0002）
 
@@ -98,7 +110,8 @@
 
 ## 2. 当前验证
 
-- 全量测试：**290 passed**（2026-11-26，含 L2 概念 / 出处 / 消歧 / 概念页 / 参照系，以及更新文档后刷新派生数据、抽取密钥不借用问答密钥、按已存储别名消歧）。这次没有重跑 `refusal_recall`，不把以前的通过数当成这次的结果
+- 全量测试：**303 passed**（2026-12-19，含 S1 正式出题、出处校验、标记隔离、不可见文档过滤，以及学习关闭时核心路径不碰 study 库）
+- 默认 τ 下库外 `refusal_recall`：重排关 **1.0**（32/32），重排开 **1.0**（32/32，`score_kind=rerank`，无 fallback）。语料是 `examples/sample_notes` 四篇，数据集 `eval/datasets/out_of_kb.jsonl`
 - `STRUCTURE.md` 已补上源文件回读与父全文迁移相关文件
 - 测试历史：本地 `test_history.log`（已 gitignore，不随仓库发布）
 
@@ -119,14 +132,14 @@
 - 同路径再入库或替换时，如果调用方没有显式传入新的 scope，会保留原来的 scope 和 hidden / private 状态，不会洗成默认可检索。显式传入 scope 才会按新范围写入并把状态放回 active
 - 多个进程共用一个 Chroma 目录时，另一个进程的 `kb repair` 或向量改写会让本进程已经加载的内存索引过期：`get` 能看到新记录，`query` 仍可能返回已删除的 id，默认检索因此变空。下一次检索会对比目录签名并重新打开客户端。跨进程改写之后，同一进程里随后的检索可能因为 mtime/fingerprint 继续漂移而每次都重新打开；结果仍然正确，本轮不处理。`kb repair` 的结果里有 `notice`，命令行也会打到 stderr：若检索仍然为空，重启那个进程。Chroma 不保证多个进程同时写入同一目录是安全的
 - `answer_log` / `audit_log` 暂无保留期与轮转策略
-- 学习切片仍是 3 道硬编码题的 today → answer → 下次到期。正式题库、每日队列策略、周报、托盘都还没有。L2 在同一张 `study.sqlite3` 里加了概念、关系、mentions 和参照系，没有 `learner_state`，也没有 S1 出题。按 PLAN §0.1，学习仍是独立模块：托盘默认开，库与组件默认关。`study.enabled=false` 时核心不创建、也不读取 `study.sqlite3`。只开总开关、关掉 `study.concepts` 时不抽取。打开概念开关不回填历史。没有抽取 key、也没有本地模型时用规则，不调用云端。相似度 0.88 只记建议合并，这次没有重标。学习「今天」是 Asia/Shanghai；P2 过期比较仍是 UTC。未到期的作答只记账，不推进下次到期
+- 没有正式题，或 `study.items` 关闭时，today → answer 仍是 3 道硬编码题。有默认可练习的正式题之后，today 改为正式题库。每日队列策略、周报、托盘都还没有。L2 / S1 在同一张 `study.sqlite3` 里，没有 `learner_state`。按 PLAN §0.1，学习仍是独立模块：托盘默认开，库与组件默认关。`study.enabled=false` 时核心不创建、也不读取 `study.sqlite3`。只开总开关、关掉 `study.concepts` 时不抽取。打开概念开关不回填历史。没有抽取 key、也没有本地模型时用规则，不调用云端。相似度 0.88 只记建议合并，这次没有重标。学习「今天」是 Asia/Shanghai；P2 过期比较仍是 UTC。未到期的作答只记账，不推进下次到期
 - 父文档扩写会整篇回读并重新清洗源文件；`KB_MAX_PARENT_CHARS` 只限制返回窗口
 - 绑定文件在入库后被修改时，扩写核对 `content_hash`，不一致则退回切块文本，不把漂移后的文件送进提示词；文件缺失同样退回切块文本。切块与源文件重新对齐要重新入库
 - 对外 REST / MCP 默认去掉绝对 `source_path` / `image_path`（`KB_EXPOSE_SOURCE_PATHS` 默认关）。相对路径仍返回。`GET /v1/documents/{doc_id}` 默认不含全文，`include_text=true` 才返回 inline 正文。打开原文用 `kb open <doc_id>` 或 MCP `open_original`，门和默认检索相同：过期或不在允许 scope 里的文档打不开，也没有 `--include-expired` 旁路。本机按已绑定路径调用 Obsidian，失败再改用系统默认应用。调用方拿不到绝对路径
 - `content_hash` 与新文档 `doc_id` 存完整 SHA256（64 hex）。展示可以只用前 12 hex（`hash_display`），去重和主键不用截断值。见下方「哈希迁移」
 - `orphaned_copy` 表示源文件已经不在，库内全文留到用户处理。把文件放回且哈希一致后再跑 `migrate-parents`，会升为 `bound` 并删掉副本
 - `diverged` 表示源文件还在，但和已入库哈希不一致（不用 `orphaned_copy`，因为文件没丢）。迁移保留正文，并在结果里提示重新入库。文件改回与哈希一致后再跑一次，才会升为 `bound` 并删掉副本
-- 闸 3 声明校验、过期/冲突和近似去重已在 P2 落地。题库去重、items / reports、一等历史查询、embedding 迁移演练还没有。mentions / concept_pages 在 L2：概念开关关闭时不消费。升级前缺 `valid_until` 的旧切块要再跑一次 `kb governance backfill`，否则默认检索的时效 `where` 不会命中它们
+- 闸 3 声明校验、过期/冲突和近似去重已在 P2 落地。题库去重已随 S1 落地。reports、一等历史查询、embedding 迁移演练还没有。mentions / concept_pages 在 L2：概念开关关闭时不消费。items 在 S1：出题开关关闭时不消费。升级前缺 `valid_until` 的旧切块要再跑一次 `kb governance backfill`，否则默认检索的时效 `where` 不会命中它们
 - 同步通道预留已落地：许可模型、稳定 id、本机路径映射，默认关闭，不传输内容，不做移动端。托盘 / 小窗尚未实现。本机 MCP（stdio）和按绑定路径打开原文已落地
 - 工作知识管理不是当前 MVP
 
@@ -151,9 +164,10 @@
 2. **学习切片已落地**（2026-11-12）：3 道硬编码题，`kb study today` → `kb study answer` → 下次到期。今天按 Asia/Shanghai。未到期再答只记账。这刀不抽取概念，不是 S1。托盘或小窗没有做。正式闪卡生成仍是 S1，排在第 5 条 L2 之后。L2 已落地，见第 5 条。连续使用 3 天的 Go/No-Go 还没做
 3. **本机 MCP 与打开原文已落地**（2026-11-12）：`kb mcp`（stdio）提供 search / ask；`study.enabled` 打开后才有 study，并通知工具列表变化。`kb open <doc_id>` 与 MCP `open_original` 用已绑定路径打开原文，门和默认检索相同（含过期与 scope 允许列表），没有 `--include-expired` 旁路。优先 Obsidian，启动失败再用系统默认应用。对外响应默认去掉绝对路径。不监听端口，也不是通用文件或 shell 工具。托盘 / 小窗没有做。MCP 不提供概念工具。L2 见第 5 条。同步通道预留见下一条
 4. **同步通道预留已落地**（2026-11-25）：许可模型、稳定 id、本机路径映射。`remote` 与 `lan` 分开，健康数据进入远程要单独许可，原件全文不进这条通道。不做移动端，也不做完整同步传输
-5. **L2 知识结构已落地**（2026-11-26）：概念、出处、消歧、概念页，以及参照系的覆盖率与缺口。掌握度在没有学习记录时留空。做完才进入 S1 正式出题；S1 还没做
-6. **人生时间线前置**：健康和敏感范围只走本地模型或直接拒绝；这些问答不进明文日志
-7. **人生时间线**：事实、事件、健康。工作模块不是当前 MVP
+5. **L2 知识结构已落地**（2026-11-26）：概念、出处、消歧、概念页，以及参照系的覆盖率与缺口。掌握度在没有学习记录时留空
+6. **S1 正式出题与判分已落地**（2026-12-19）：三种题型、出处校验、去重、标记隔离、CLI 答题和题目统计。S2 学习者模型还没做
+7. **人生时间线前置**：健康和敏感范围只走本地模型或直接拒绝；这些问答不进明文日志
+8. **人生时间线**：事实、事件、健康。工作模块不是当前 MVP
 
 ## 6. 恢复方式
 
@@ -189,6 +203,10 @@
 .venv/bin/kb study concepts merge <keep> <drop>
 .venv/bin/kb study outline import <file.yaml>
 .venv/bin/kb study outline coverage --domain rag
+.venv/bin/kb study items generate
+.venv/bin/kb study items
+.venv/bin/kb study items flag <item_id>
+.venv/bin/kb study stats
 .venv/bin/kb study drain
 .venv/bin/kb study backfill --dry-run
 .venv/bin/kb study disable
@@ -203,7 +221,7 @@
 # 缺 valid_until 的旧切块不会被默认检索的时效 where 命中
 .venv/bin/kb governance backfill
 
-# 消化 doc_events。概念开关打开时连同 mentions / concept_pages；否则它们仍在 residual
+# 消化 doc_events。概念开关打开时连同 mentions / concept_pages；出题开关打开时连同 items；否则它们仍在 residual
 .venv/bin/kb governance drain
 
 # 库外拒答：refusal_recall。不调用裁判

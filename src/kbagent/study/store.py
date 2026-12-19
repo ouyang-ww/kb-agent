@@ -2,7 +2,7 @@
 
 v1 是硬编码复习：题目、作答、复习状态。作答不能从文档重建。
 v2 起增加概念、关系、mentions、参照系。这些是派生数据，可以按事件重放。
-不建 learner_state，也不把原件全文写进这个库。
+v3 起正式题目补上概念、选项、评分点和出处定位。不建 learner_state，也不把原件全文写进这个库。
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from pathlib import Path
 from ..errors import KBError, NotFoundError
 from .calendar import shanghai_today
 from .cards import HARDCODED_CARDS, PROMPT_VERSION, is_correct
+from .grade import grade_item
 from .scheduler import DEFAULT_EASE, ReviewState, grade_for_outcome, schedule
 
 # 同一天再答，或到期日之前作答：尝试要留下，SM-2 不动。
@@ -135,11 +136,40 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 """
 
+_ITEM_COLUMNS = (
+    ("concept_ids", "TEXT NOT NULL DEFAULT '[]'"),
+    ("options_json", "TEXT"),
+    ("rubric_json", "TEXT"),
+    ("source_doc_id", "TEXT NOT NULL DEFAULT ''"),
+    ("source_chunk_id", "TEXT"),
+    ("model", "TEXT"),
+    ("flagged", "INTEGER NOT NULL DEFAULT 0"),
+)
+_ATTEMPT_COLUMNS = (
+    ("latency_ms", "INTEGER"),
+    ("feedback", "TEXT"),
+)
+
+_SCHEMA_V3 = """
+CREATE TABLE IF NOT EXISTS item_generations (
+  chunk_id       TEXT NOT NULL,
+  doc_id         TEXT NOT NULL,
+  concept_id     TEXT NOT NULL,
+  chunk_hash     TEXT NOT NULL,
+  prompt_version TEXT NOT NULL,
+  created_at     TEXT NOT NULL,
+  PRIMARY KEY (chunk_id, concept_id, chunk_hash, prompt_version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_items_idem
+  ON items(content_hash, prompt_version, type);
+"""
+
 _DUE_SQL = """
 SELECT i.id, i.type, i.stem, i.source_label, r.next_due, r.reps, r.lapses
 FROM items i
 JOIN reviews r ON r.item_id = i.id
 WHERE i.status = 'active' AND r.next_due <= ?
+  AND IFNULL(i.source_doc_id, '') = ''
 ORDER BY r.next_due, i.id
 """
 
@@ -191,7 +221,31 @@ class StudyStore:
                 "INSERT INTO schema_version(version, applied_at) VALUES (2, ?)",
                 (_now(),),
             )
+            version = 2
+        if version < 3:
+            self._migrate_v3()
+            self._conn.execute(
+                "INSERT INTO schema_version(version, applied_at) VALUES (3, ?)",
+                (_now(),),
+            )
         self._conn.commit()
+
+    def _migrate_v3(self) -> None:
+        existing_items = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(items)").fetchall()
+        }
+        for name, decl in _ITEM_COLUMNS:
+            if name not in existing_items:
+                self._conn.execute(f"ALTER TABLE items ADD COLUMN {name} {decl}")
+        existing_attempts = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(attempts)").fetchall()
+        }
+        for name, decl in _ATTEMPT_COLUMNS:
+            if name not in existing_attempts:
+                self._conn.execute(f"ALTER TABLE attempts ADD COLUMN {name} {decl}")
+        self._conn.executescript(_SCHEMA_V3)
 
     def _seed_locked(self, on: date) -> None:
         """缺的硬编码题补上，并把第一次到期放在 on。已有行不动。"""
@@ -243,6 +297,7 @@ class StudyStore:
         *,
         confidence: int | None,
         on: date,
+        llm=None,
     ) -> dict:
         if not isinstance(response, str):
             raise KBError("response 必须是字符串")
@@ -257,7 +312,8 @@ class StudyStore:
             row = self._conn.execute(
                 """
                 SELECT i.id, i.answer, i.accept_json, i.source_label, i.source_span,
-                       i.status, r.ease, r.interval_d, r.reps, r.lapses, r.next_due
+                       i.status, i.source_doc_id, i.prompt_version,
+                       r.ease, r.interval_d, r.reps, r.lapses, r.next_due
                 FROM items i
                 JOIN reviews r ON r.item_id = i.id
                 WHERE i.id = ?
@@ -267,7 +323,19 @@ class StudyStore:
             if row is None or row["status"] != "active":
                 raise NotFoundError(f"题目不存在: {key}")
             accept = tuple(json.loads(row["accept_json"] or "[]"))
-            correct = 1.0 if is_correct(row["answer"], accept, response) else 0.0
+            graded_item = self._item_for_grade_locked(key)
+            formal = bool(graded_item.get("source_doc_id")) and graded_item.get(
+                "prompt_version"
+            ) != PROMPT_VERSION
+            if formal:
+                judged = grade_item(graded_item, response, llm=llm)
+                correct = float(judged["correct"])
+                grader = str(judged.get("grader") or "exact")
+                feedback = str(judged.get("feedback") or "")
+            else:
+                correct = 1.0 if is_correct(row["answer"], accept, response) else 0.0
+                grader = "exact"
+                feedback = ""
             current_due = date.fromisoformat(row["next_due"])
             # 到期日之前（含同一天已经推过后）只记账。reps / lapses 也保持不动。
             if current_due > on:
@@ -301,8 +369,8 @@ class StudyStore:
                 self._conn.execute(
                     """
                     INSERT INTO attempts(
-                      id, item_id, ts, response, correct, confidence, grader, next_due
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'exact', ?)
+                      id, item_id, ts, response, correct, confidence, grader, next_due, feedback
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         uuid.uuid4().hex,
@@ -311,7 +379,9 @@ class StudyStore:
                         response,
                         correct,
                         confidence,
+                        grader,
                         next_due,
+                        feedback,
                     ),
                 )
                 if schedule_updated:
@@ -331,7 +401,8 @@ class StudyStore:
             "item_id": key,
             "correct": correct,
             "grade": grade,
-            "grader": "exact",
+            "grader": grader,
+            "feedback": feedback,
             "response": response,
             "confidence": confidence,
             "schedule_updated": schedule_updated,
@@ -778,6 +849,249 @@ class StudyStore:
             ).fetchall()
         return {row["name"] for row in rows}
 
+    def _item_for_grade_locked(self, item_id: str) -> dict:
+        row = self._conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+        if row is None:
+            return {}
+        return _formal_item(row)
+
+    def get_item(self, item_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM items WHERE id = ?", (item_id,)
+            ).fetchone()
+        return None if row is None else _formal_item(row)
+
+    def insert_formal_item(self, draft: dict, *, on: date, prompt_version: str) -> dict | None:
+        from .items import ITEMS_PROMPT, item_content_hash
+
+        kind = str(draft.get("type") or "")
+        stem = str(draft.get("stem") or "")
+        answer = str(draft.get("answer") or "")
+        span = str(draft.get("source_span") or "")
+        digest = item_content_hash(stem, answer, span, kind)
+        item_id = "i_" + digest[:16]
+        stamp = _now()
+        day = on.isoformat()
+        with self._lock:
+            exists = self._conn.execute(
+                """
+                SELECT id FROM items
+                WHERE content_hash = ? AND prompt_version = ? AND type = ?
+                """,
+                (digest, prompt_version or ITEMS_PROMPT, kind),
+            ).fetchone()
+            if exists is not None:
+                return None
+            self._conn.execute(
+                """
+                INSERT INTO items(
+                  id, type, stem, answer, accept_json, source_label, source_span,
+                  content_hash, prompt_version, status, created_at, concept_ids,
+                  options_json, rubric_json, source_doc_id, source_chunk_id, model, flagged
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    item_id,
+                    kind,
+                    stem,
+                    answer,
+                    json.dumps(list(draft.get("accept") or []), ensure_ascii=False),
+                    str(draft.get("source_label") or draft.get("source_doc_id") or ""),
+                    span,
+                    digest,
+                    prompt_version or ITEMS_PROMPT,
+                    stamp,
+                    json.dumps(list(draft.get("concept_ids") or []), ensure_ascii=False),
+                    json.dumps(list(draft.get("options") or []), ensure_ascii=False),
+                    json.dumps(list(draft.get("rubric") or []), ensure_ascii=False),
+                    str(draft.get("source_doc_id") or ""),
+                    str(draft.get("source_chunk_id") or ""),
+                    str(draft.get("model") or ""),
+                ),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO reviews(
+                  item_id, ease, interval_d, reps, lapses, next_due, updated_at
+                ) VALUES (?, ?, 0, 0, 0, ?, ?)
+                ON CONFLICT(item_id) DO NOTHING
+                """,
+                (item_id, DEFAULT_EASE, day, stamp),
+            )
+            self._conn.commit()
+        return self.get_item(item_id)
+
+    def list_formal_items(self, *, status: str | None = None) -> list[dict]:
+        sql = "SELECT * FROM items WHERE IFNULL(source_doc_id, '') != ''"
+        params: list = []
+        if status is not None:
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY created_at, id"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [_formal_item(row) for row in rows]
+
+    def list_formal_stems(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT stem FROM items
+                WHERE IFNULL(source_doc_id, '') != '' AND status != 'retired'
+                """
+            ).fetchall()
+        return [str(row["stem"]) for row in rows]
+
+    def due_formal(self, on: date) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT i.*, r.next_due, r.reps, r.lapses
+                FROM items i
+                JOIN reviews r ON r.item_id = i.id
+                WHERE i.status = 'active'
+                  AND IFNULL(i.source_doc_id, '') != ''
+                  AND r.next_due <= ?
+                ORDER BY r.next_due, i.id
+                """,
+                (on.isoformat(),),
+            ).fetchall()
+        found = []
+        for row in rows:
+            item = _formal_item(row)
+            item["next_due"] = row["next_due"]
+            item["reps"] = int(row["reps"])
+            item["lapses"] = int(row["lapses"])
+            found.append(item)
+        return found
+
+    def active_item_count(self, concept_id: str) -> int:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT concept_ids FROM items
+                WHERE status = 'active' AND IFNULL(source_doc_id, '') != ''
+                """
+            ).fetchall()
+        count = 0
+        for row in rows:
+            ids = json.loads(row["concept_ids"] or "[]")
+            if concept_id in ids:
+                count += 1
+        return count
+
+    def flag_item(self, item_id: str) -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM items WHERE id = ?", (item_id,)
+            ).fetchone()
+            if row is None or not str(row["source_doc_id"] or ""):
+                raise NotFoundError("题目不存在")
+            self._conn.execute(
+                """
+                UPDATE items SET status = 'quarantined', flagged = 1
+                WHERE id = ?
+                """,
+                (item_id,),
+            )
+            self._conn.commit()
+        found = self.get_item(item_id)
+        if found is None:
+            raise NotFoundError("题目不存在")
+        return found
+
+    def retire_doc_items(self, doc_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE items SET status = 'retired'
+                WHERE source_doc_id = ? AND status != 'retired'
+                """,
+                (doc_id,),
+            )
+            self._conn.commit()
+
+    def item_attempt_stats(self, item_id: str) -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS n, IFNULL(SUM(correct), 0) AS s
+                FROM attempts WHERE item_id = ?
+                """,
+                (item_id,),
+            ).fetchone()
+        exposures = int(row["n"] if row is not None else 0)
+        correct_sum = float(row["s"] if row is not None else 0)
+        return {
+            "exposures": exposures,
+            "correct_sum": correct_sum,
+            "accuracy": None if exposures == 0 else round(correct_sum / exposures, 4),
+        }
+
+    def formal_flag_rate(self) -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                  COUNT(*) AS total,
+                  SUM(CASE WHEN status = 'quarantined' OR flagged = 1 THEN 1 ELSE 0 END) AS flagged
+                FROM items
+                WHERE IFNULL(source_doc_id, '') != '' AND status != 'retired'
+                """
+            ).fetchone()
+        total = int(row["total"] if row is not None else 0)
+        flagged = int(row["flagged"] or 0) if row is not None else 0
+        return {
+            "total": total,
+            "flagged": flagged,
+            "rate": 0.0 if total == 0 else flagged / total,
+        }
+
+    def has_item_generation(
+        self, chunk_id: str, chunk_hash: str, prompt_version: str, concept_id: str
+    ) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM item_generations
+                WHERE chunk_id = ? AND chunk_hash = ? AND prompt_version = ? AND concept_id = ?
+                """,
+                (chunk_id, chunk_hash, prompt_version, concept_id),
+            ).fetchone()
+        return row is not None
+
+    def save_item_generation(
+        self,
+        *,
+        chunk_id: str,
+        doc_id: str,
+        concept_id: str,
+        chunk_hash: str,
+        prompt_version: str,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO item_generations(
+                  chunk_id, doc_id, concept_id, chunk_hash, prompt_version, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chunk_id, concept_id, chunk_hash, prompt_version) DO NOTHING
+                """,
+                (chunk_id, doc_id, concept_id, chunk_hash, prompt_version, _now()),
+            )
+            self._conn.commit()
+
+    def clear_item_generations(self, doc_id: str | None = None) -> None:
+        with self._lock:
+            if doc_id is None:
+                self._conn.execute("DELETE FROM item_generations")
+            else:
+                self._conn.execute(
+                    "DELETE FROM item_generations WHERE doc_id = ?", (doc_id,)
+                )
+            self._conn.commit()
+
 
 def _public_item(row: sqlite3.Row) -> dict:
     """今日队列。不含答案，也不含出处片段，避免把答案直接露出来。"""
@@ -816,6 +1130,30 @@ def _mention_row(row: sqlite3.Row) -> dict:
         "chunk_id": row["chunk_id"],
         "snippet": row["snippet"],
         "created_at": row["created_at"],
+    }
+
+
+def _formal_item(row: sqlite3.Row) -> dict:
+    data = dict(row)
+    return {
+        "id": data["id"],
+        "type": data["type"],
+        "stem": data["stem"],
+        "answer": data["answer"],
+        "accept": json.loads(data.get("accept_json") or "[]"),
+        "source_label": data.get("source_label") or "",
+        "source_span": data.get("source_span") or "",
+        "content_hash": data.get("content_hash") or "",
+        "prompt_version": data.get("prompt_version") or "",
+        "status": data.get("status") or "",
+        "created_at": data.get("created_at") or "",
+        "concept_ids": json.loads(data.get("concept_ids") or "[]"),
+        "options": json.loads(data.get("options_json") or "[]") if data.get("options_json") else [],
+        "rubric": json.loads(data.get("rubric_json") or "[]") if data.get("rubric_json") else [],
+        "source_doc_id": data.get("source_doc_id") or "",
+        "source_chunk_id": data.get("source_chunk_id") or "",
+        "model": data.get("model") or "",
+        "flagged": int(data.get("flagged") or 0),
     }
 
 

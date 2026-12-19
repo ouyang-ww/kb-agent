@@ -15,11 +15,24 @@ class StudyAPI:
         self,
         opener: Callable[[], StudyService],
         concepts: Callable[[], object] | None = None,
+        items: Callable[[], object] | None = None,
+        items_enabled: Callable[[], bool] | None = None,
     ) -> None:
         self._open = opener
         self._concepts = concepts
+        self._items = items
+        self._items_enabled = items_enabled or (lambda: False)
 
     def today(self, on: date | None = None) -> list[dict]:
+        if self._items_enabled() and self._items is not None:
+            bank = self._items()
+            if bank.has_visible_formal():
+                day = on
+                if day is None:
+                    from .calendar import shanghai_today
+
+                    day = shanghai_today()
+                return bank.due(day)
         return self._open().today(on=on)
 
     def answer(
@@ -30,17 +43,32 @@ class StudyAPI:
         confidence: int | None = None,
         on: date | None = None,
     ) -> dict:
+        llm = None
+        if self._items_enabled() and self._items is not None:
+            bank = self._items()
+            item = self._open().store.get_item(item_id)
+            if item is not None and item.get("source_doc_id"):
+                bank.require_visible(item_id)
+                llm = bank.grader_client()
         return self._open().answer(
             item_id,
             response,
             confidence=confidence,
             on=on,
+            llm=llm,
         )
 
     def _index(self):
         if self._concepts is None:
             raise KBError("概念抽取还没有接上")
         return self._concepts()
+
+    def _bank(self):
+        if not self._items_enabled():
+            raise KBError("出题已关闭（study.items=off）")
+        if self._items is None:
+            raise KBError("正式出题还没有接上")
+        return self._items()
 
     def list_concepts(self) -> list[dict]:
         rows = self._index().list_visible()
@@ -62,6 +90,21 @@ class StudyAPI:
 
     def outline_coverage(self, domain: str | None = None) -> dict:
         return self._index().coverage(domain)
+
+    def list_items(self) -> list[dict]:
+        return self._bank().list_visible()
+
+    def list_quarantined_items(self) -> list[dict]:
+        return self._bank().list_visible(status="quarantined")
+
+    def flag_item(self, item_id: str) -> dict:
+        return self._bank().flag(item_id)
+
+    def item_stats(self) -> dict:
+        return self._bank().stats()
+
+    def generate_items(self, doc_ids: list[str], *, dry_run: bool = False) -> dict:
+        return self._bank().generate_visible(doc_ids, dry_run=dry_run)
 
 
 def _public_concept(row: dict) -> dict:

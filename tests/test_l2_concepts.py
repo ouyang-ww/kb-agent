@@ -655,7 +655,8 @@ def test_extractor_sends_study_key_not_the_qa_key(tmp_path, monkeypatch):
         assert [row["name"] for row in kb.study.list_concepts()] == ["重排"]
     finally:
         kb.close()
-    assert sent == ["extract-secret"]
+    assert sent
+    assert all(key == "extract-secret" for key in sent)
     assert all(key != "qa-secret" for key in sent)
 
     from kbagent.study.concepts import build_extractor
