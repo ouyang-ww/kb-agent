@@ -44,12 +44,14 @@ class StudyAPI:
         on: date | None = None,
     ) -> dict:
         llm = None
-        if self._items_enabled() and self._items is not None:
-            bank = self._items()
+        if self._items is not None:
             item = self._open().store.get_item(item_id)
             if item is not None and item.get("source_doc_id"):
+                # 正式题即使关掉 study.items 也要做可见性检查，避免按已知 id 漏出处。
+                bank = self._items()
                 bank.require_visible(item_id)
-                llm = bank.grader_client()
+                if self._items_enabled():
+                    llm = bank.grader_client()
         return self._open().answer(
             item_id,
             response,

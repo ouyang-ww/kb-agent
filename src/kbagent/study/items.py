@@ -374,17 +374,19 @@ class ItemBank:
         for concept_id in item.get("concept_ids") or []:
             if concept_id not in visible_ids:
                 return False
-        hidden_text = self._invisible_concept_text()
-        blob = " ".join(
-            [
-                str(item.get("stem") or ""),
-                str(item.get("source_span") or ""),
-                " ".join(str(option) for option in (item.get("options") or [])),
-            ]
+        hidden_fields = self._invisible_concept_fields()
+        candidates = [
+            str(item.get("stem") or ""),
+            str(item.get("source_span") or ""),
+            *[str(option) for option in (item.get("options") or [])],
+        ]
+        return not any(
+            _same_field(candidate, hidden)
+            for candidate in candidates
+            for hidden in hidden_fields
         )
-        return not any(piece and piece in blob for piece in hidden_text)
 
-    def _invisible_concept_text(self) -> list[str]:
+    def _invisible_concept_fields(self) -> list[str]:
         visible_ids = {row["id"] for row in self._visible_concepts()}
         found = []
         for concept in self.store.list_concepts(status="active"):
@@ -392,7 +394,7 @@ class ItemBank:
                 continue
             for piece in (concept.get("name"), concept.get("definition"), *(concept.get("aliases") or [])):
                 text = str(piece or "").strip()
-                if len(text) >= 2:
+                if text:
                     found.append(text)
         return found
 
@@ -568,6 +570,19 @@ def _stable_shuffle(options: list[str], seed: str) -> list[str]:
         key=lambda option: hashlib.sha256(f"{seed}\n{option}".encode("utf-8")).hexdigest(),
     )
     return ranked
+
+
+def _same_field(left: str, right: str) -> bool:
+    """整字段相等才算命中。短名出现在更长句子里不算。"""
+    a = (left or "").strip()
+    b = (right or "").strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    folded_a = normalize_name(a)
+    folded_b = normalize_name(b)
+    return bool(folded_a) and folded_a == folded_b
 
 
 def _cosine(left: list[float], right: list[float]) -> float:

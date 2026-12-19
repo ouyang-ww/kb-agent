@@ -381,6 +381,79 @@ def test_cli_items_have_no_absolute_path(kb, tmp_path, monkeypatch):
     kb.close()
 
 
+def test_items_off_answer_still_hides_invisible_formal_source(kb):
+    _enable(kb)
+    _seed_notes(kb)
+    items = kb.study.list_items()
+    assert items
+    target = items[0]
+    stored = kb._open_study().store.get_item(target["id"])
+    source_doc = stored["source_doc_id"]
+    span = stored["source_span"]
+    kb.hide_document(source_doc)
+    kb.set_flag("study.items", False)
+    with pytest.raises(NotFoundError) as caught:
+        kb.study.answer(target["id"], stored["answer"], on=DAY)
+    assert span not in str(caught.value)
+    hardcoded = kb.study.answer(
+        "rag-fullname",
+        "Retrieval-Augmented Generation",
+        on=DAY,
+    )
+    assert hardcoded["correct"] == 1.0
+    assert hardcoded["item_id"] == "rag-fullname"
+    kb.close()
+
+
+def test_short_hidden_name_does_not_hide_visible_items(kb):
+    _enable(kb)
+    _seed_notes(kb)
+    before = kb.study.list_items()
+    assert before
+    visible_ids = {row["id"] for row in before}
+    store = kb._open_study().store
+    store.insert_concept(
+        concept_id="c_short_hidden",
+        name="向量",
+        normalized="向量",
+        domain="general",
+        definition="短",
+        aliases=["检索"],
+        entity_type="Concept",
+    )
+    listed = kb.study.list_items()
+    due = kb.study.today(on=DAY)
+    assert {row["id"] for row in listed} == visible_ids
+    assert {row["id"] for row in due} <= visible_ids
+    blob = json.dumps(listed, ensure_ascii=False)
+    assert "向量检索" in blob or any("向量" in (row.get("stem") or "") for row in listed)
+    kb.close()
+
+
+def test_mcq_hidden_when_option_equals_invisible_concept_field(kb):
+    _enable(kb)
+    _seed_notes(kb)
+    items = kb.study.list_items()
+    mcq = next((row for row in items if row["type"] == "mcq" and row.get("options")), None)
+    assert mcq is not None
+    option = mcq["options"][0]
+    store = kb._open_study().store
+    store.insert_concept(
+        concept_id="c_hidden_option",
+        name="不可见干扰概念",
+        normalized="不可见干扰概念",
+        domain="general",
+        definition=option,
+        aliases=[option],
+        entity_type="Concept",
+    )
+    listed_ids = {row["id"] for row in kb.study.list_items()}
+    due_ids = {row["id"] for row in kb.study.today(on=DAY)}
+    assert mcq["id"] not in listed_ids
+    assert mcq["id"] not in due_ids
+    kb.close()
+
+
 def test_heuristic_drafts_stay_inside_the_span():
     concept = {"id": "c1", "name": "重排", "definition": "对初检结果再排序的步骤"}
     others = [

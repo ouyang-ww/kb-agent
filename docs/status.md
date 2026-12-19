@@ -97,7 +97,7 @@
 - **答题**：CLI 优先。`kb study today` / `kb study answer` 仍可用。没有正式题，或 `study.items` 关闭时，today 仍是原来的 3 道硬编码题。一旦出现默认可练习的正式题，today 改为这些正式题
 - **统计**：`kb study stats` 给出曝光数、正确率、被标记率
 - **开关**：`study.enabled` 与 `study.items` 都打开才出题。打开开关不批量出历史题。`kb study items generate` 才按已有概念出题。打开之后的新入库会按该篇增量出题。关闭不删已有题目
-- **可见性**：隐藏、private、secret、已过期、不在默认 scope 允许列表，以及 `exclude_from_learning` 的文档，不出现在默认出题、题目列表和答题结果里。命令输出不带绝对路径
+- **可见性**：隐藏、private、secret、已过期、不在默认 scope 允许列表，以及 `exclude_from_learning` 的文档，不出现在默认出题、题目列表和答题结果里。正式题即使关掉 `study.items`，按已知 id 作答仍做可见性检查，来源不可见时不返回出处。单选干扰项按选项整体匹配不可见概念的名称、定义或别名；短名作为子串出现在可见题文字里时，不把可见题藏掉。命令输出不带绝对路径
 - **没有做**：S2 学习者模型 / Elo、每日队列策略、周报、托盘 / 小窗、人生时间线。可选的 explain / contrast 题型和 `error_type` 没有做。学习切片的 Asia/Shanghai「今天」和「未到期再答只记账」没有改。P1 的 τ、P2 的 UTC 时效钟没有改
 
 ### 原件不双写（2026-11-04，ADR 0002）
@@ -110,7 +110,7 @@
 
 ## 2. 当前验证
 
-- 全量测试：**303 passed**（2026-12-19，含 S1 正式出题、出处校验、标记隔离、不可见文档过滤，以及学习关闭时核心路径不碰 study 库）
+- 全量测试：**306 passed**（2026-12-19，含 S1 正式出题、出处校验、标记隔离、不可见文档过滤、items 关闭后正式题仍做可见性检查，以及短名不再误藏可见题）
 - 默认 τ 下库外 `refusal_recall`：重排关 **1.0**（32/32），重排开 **1.0**（32/32，`score_kind=rerank`，无 fallback）。语料是 `examples/sample_notes` 四篇，数据集 `eval/datasets/out_of_kb.jsonl`
 - `STRUCTURE.md` 已补上源文件回读与父全文迁移相关文件
 - 测试历史：本地 `test_history.log`（已 gitignore，不随仓库发布）
