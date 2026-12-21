@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 
 _DERIVED_CONSUMERS = ("mentions", "concept_pages")
 _DERIVED_ARMED = "study.concepts.armed"
+_ITEMS_CONSUMER = "items"
+_ITEMS_ARMED = "study.items.armed"
 
 
 def _drain_touched(report: dict[str, Any]) -> bool:
@@ -189,6 +191,7 @@ class KnowledgeBase:
         self._derived_thread: threading.Thread | None = None
         self._last_derived_report: dict[str, Any] | None = None
         self._extractor_override = None
+        self._item_generator_override = None
         self._arm_derived_if_needed()
 
     # ================= 写入 / 管理 =================
@@ -396,10 +399,11 @@ class KnowledgeBase:
         """推进已实现的消费者。
 
         概念消费者只在总开关和概念开关都打开时挂上。
-        关掉时 mentions / concept_pages 仍留在 residual，游标不动，也不打开学习库。
+        出题消费者只在总开关和出题开关都打开时挂上。
+        关掉时对应名字仍留在 residual，游标不动。核心路径不打开学习库。
         """
         consumers: list[Any] = [self._vector_consumer]
-        if self._derived_active():
+        if self._concepts_active() or self._items_active():
             consumers.extend(self._derived_consumers())
         return drain_consumers(self.governance, consumers)
 
@@ -425,9 +429,19 @@ class KnowledgeBase:
         summary["consumers"] = self.drain_consumers()
         return summary
 
+    def generate_items(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """显式按已有概念出题。打开出题开关不会走这里。"""
+        if not self.flag("study.enabled"):
+            raise StudyDisabledError()
+        if not self.flag("study.items"):
+            raise KBError("出题已关闭（study.items=off）")
+        docs = self._doc_store.list()
+        visible = [doc.doc_id for doc in docs if self._doc_in_concepts(doc.doc_id)]
+        return self.study.generate_items(visible, dry_run=dry_run)
+
     def flush_derived(self) -> dict[str, Any]:
         """等这一轮派生消费结束。开关关闭时什么都不做，也不创建学习库。"""
-        if not self._derived_active():
+        if not self._concepts_active() and not self._items_active():
             return {"skipped": True}
         self._kick_derived()
         self._join_derived()
@@ -440,20 +454,25 @@ class KnowledgeBase:
         return follow
 
     def _after_write(self) -> None:
-        if not self._derived_active():
+        if not self._concepts_active() and not self._items_active():
             return
         self._kick_derived()
 
     def _derived_active(self) -> bool:
+        return self._concepts_active()
+
+    def _concepts_active(self) -> bool:
         return self.flag("study.enabled") and self.flag("study.concepts")
 
+    def _items_active(self) -> bool:
+        return self.flag("study.enabled") and self.flag("study.items")
+
     def _arm_derived_if_needed(self) -> None:
-        """进程起来时如果概念抽取已经开着，只跳过此刻之前的事件。"""
-        if not self._derived_active():
-            return
-        if self.governance.get_pointer(_DERIVED_ARMED) == "1":
-            return
-        self._arm_derived(jump=False)
+        """进程起来时如果概念或出题已经开着，只跳过此刻之前的事件。"""
+        if self._concepts_active() and self.governance.get_pointer(_DERIVED_ARMED) != "1":
+            self._arm_derived(jump=False)
+        if self._items_active() and self.governance.get_pointer(_ITEMS_ARMED) != "1":
+            self._arm_items(jump=False)
 
     def _arm_derived(self, *, jump: bool) -> None:
         latest = self.governance.latest_event_id()
@@ -463,6 +482,14 @@ class KnowledgeBase:
                 if latest >= current:
                     self.governance.set_cursor(name, latest)
         self.governance.set_pointer(_DERIVED_ARMED, "1")
+
+    def _arm_items(self, *, jump: bool) -> None:
+        latest = self.governance.latest_event_id()
+        current = self.governance.get_cursor(_ITEMS_CONSUMER)
+        if jump or current == 0:
+            if latest >= current:
+                self.governance.set_cursor(_ITEMS_CONSUMER, latest)
+        self.governance.set_pointer(_ITEMS_ARMED, "1")
 
     def _kick_derived(self) -> None:
         with self._derived_gate:
@@ -487,7 +514,7 @@ class KnowledgeBase:
                 self._derived_pending = False
             try:
                 with self._lock:
-                    if not self._derived_active():
+                    if not self._concepts_active() and not self._items_active():
                         return
                     report = self.drain_consumers()
                 self._remember_derived_report(report)
@@ -524,10 +551,31 @@ class KnowledgeBase:
         thread.join(timeout=timeout)
 
     def _derived_consumers(self) -> list[Any]:
-        index = self._concept_index()
-        from .study.consumer import ConceptPagesConsumer, MentionsConsumer
+        consumers: list[Any] = []
+        if self._concepts_active():
+            index = self._concept_index()
+            from .study.consumer import ConceptPagesConsumer, MentionsConsumer
 
-        return [MentionsConsumer(index), ConceptPagesConsumer(index)]
+            consumers.extend([MentionsConsumer(index), ConceptPagesConsumer(index)])
+        if self._items_active():
+            from .study.consumer import ItemsConsumer
+
+            consumers.append(ItemsConsumer(self._item_bank()))
+        return consumers
+
+    def _item_bank(self):
+        from .study.items import ItemBank
+
+        return ItemBank(
+            self._open_study().store,
+            self.settings,
+            chunks_for=self._chunks_for,
+            doc_allowed=self._doc_in_concepts,
+            doc_label=self._doc_public_label,
+            embedder=self._embedder,
+            llm=self._llm,
+            generator=self._item_generator_override,
+        )
 
     def _concept_index(self):
         from .study.concepts import ConceptIndex
@@ -603,14 +651,18 @@ class KnowledgeBase:
         return self.flags.get(name)
 
     def set_flag(self, name: str, enabled: bool, actor: str = "local") -> bool:
-        before = self._derived_active()
+        before_concepts = self._concepts_active()
+        before_items = self._items_active()
         value = self.flags.set(name, enabled, actor=actor)
         self.governance.record_audit(
             "flag.set", name, actor=actor, detail={"enabled": value}
         )
-        if self._derived_active() and not before:
+        if self._concepts_active() and not before_concepts:
             # 打开时把游标放到当前事件末尾，不回放历史。
             self._arm_derived(jump=True)
+        if self._items_active() and not before_items:
+            # 打开出题不批量生成历史题目。
+            self._arm_items(jump=True)
         return value
 
     def _open_study(self):
@@ -631,7 +683,12 @@ class KnowledgeBase:
         if self._study_api is None:
             from .study.api import StudyAPI
 
-            self._study_api = StudyAPI(self._open_study, self._concept_index)
+            self._study_api = StudyAPI(
+                self._open_study,
+                self._concept_index,
+                self._item_bank,
+                lambda: self.flag("study.items"),
+            )
         return self._study_api
 
     @property

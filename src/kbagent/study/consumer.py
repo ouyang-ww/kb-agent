@@ -42,3 +42,28 @@ class ConceptPagesConsumer:
         if not event.get("doc_id") and not event.get("event"):
             return
         self.index.rebuild_pages()
+
+
+class ItemsConsumer:
+    """正式出题。只处理打开开关之后的新事件，不回放历史。"""
+
+    name = "items"
+
+    def __init__(self, bank) -> None:
+        self.bank = bank
+
+    def handle(self, event: dict) -> None:
+        kind = str(event.get("event") or "")
+        doc_id = str(event.get("doc_id") or "")
+        if not doc_id:
+            return
+        if kind == "delete":
+            self.bank.forget_doc(doc_id)
+            return
+        if kind == "update":
+            self.bank.refresh_doc(doc_id)
+            return
+        if kind in {"hide", "unhide"}:
+            return
+        if kind in _EXTRACT_EVENTS:
+            self.bank.generate_doc(doc_id)

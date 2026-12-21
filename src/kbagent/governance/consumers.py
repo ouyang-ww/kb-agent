@@ -1,7 +1,7 @@
 """doc_events 的消费者。
 
-P1 接上了向量索引。mentions / concept_pages 由学习模块在开关打开时挂进来；
-没挂上的名字仍留在 residual，游标保持不动。items / reports / queue / cache 还没有模块。
+P1 接上了向量索引。mentions / concept_pages / items 由学习模块在开关打开时挂进来；
+没挂上的名字仍留在 residual，游标保持不动。reports / queue / cache 还没有模块。
 """
 
 from __future__ import annotations
