@@ -429,10 +429,14 @@ def _study_call(kb: KnowledgeBase, fn):
 @study_app.command("today")
 def study_today(
     as_json: bool = typer.Option(False, "--json", help="JSON 输出，不含答案"),
+    minutes: Optional[int] = typer.Option(None, "--minutes", help="时间预算，分钟"),
+    vacation: bool = typer.Option(False, "--vacation", help="休假模式，最多 5 道"),
 ):
-    """列出今天到期的题。没有正式题时仍是 3 道硬编码题。今天按 Asia/Shanghai。"""
+    """列出今天的队列。没有正式题时仍是 3 道硬编码题。今天按 Asia/Shanghai。"""
     kb = _kb()
-    rows = _study_call(kb, lambda: kb.study.today())
+    rows = _study_call(
+        kb, lambda: kb.study.today(minutes=minutes, vacation=vacation)
+    )
     if as_json:
         typer.echo(json.dumps(rows, ensure_ascii=False, indent=2))
         return
@@ -680,7 +684,7 @@ def items_list(
     if ctx.invoked_subcommand is not None:
         return
     kb = _kb()
-    rows = _study_call(kb, kb.study.list_items)
+    rows = _study_call(kb, lambda: kb.study.list_items())
     public = [
         {
             "id": row["id"],
@@ -744,7 +748,7 @@ def items_review(
 ):
     """列出隔离区里的题。"""
     kb = _kb()
-    rows = _study_call(kb, kb.study.list_quarantined_items)
+    rows = _study_call(kb, lambda: kb.study.list_quarantined_items())
     public = [
         {
             "id": row["id"],
@@ -768,16 +772,27 @@ def items_review(
 def study_stats(
     as_json: bool = typer.Option(False, "--json"),
 ):
-    """题目统计：曝光数、正确率、被标记率。"""
+    """题目统计：曝光数、正确率、被标记率，以及校准误差。"""
     kb = _kb()
-    report = _study_call(kb, kb.study.item_stats)
+    report = _study_call(kb, lambda: kb.study.item_stats())
     if as_json:
         typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
         return
     accuracy = "尚无作答" if report["accuracy"] is None else f"{report['accuracy']:.3f}"
     flag_rate = "无题目" if report["flag_rate"] is None else f"{report['flag_rate']:.3f}"
+    calibration = (
+        "尚无信心值"
+        if report.get("calibration_error") is None
+        else f"{report['calibration_error']:.3f}"
+    )
+    overconfidence = (
+        "尚无信心值"
+        if report.get("overconfidence") is None
+        else f"{report['overconfidence']:.3f}"
+    )
     typer.echo(f"题目 {report['items']} 道，曝光 {report['exposures']} 次")
     typer.echo(f"正确率 {accuracy}，被标记率 {flag_rate}")
+    typer.echo(f"校准误差 {calibration}，过度自信 {overconfidence}")
     if report.get("paused"):
         typer.echo("被标记率超过 10%，已暂停自动出题")
 
