@@ -18,7 +18,9 @@ from ..ingestion.loaders import content_hash
 from .cards import PROMPT_VERSION as HARDCODED_PROMPT
 from .cards import normalize_answer
 from .extract import resolve_extract_target
+from .mastery import EVIDENCE_LIMIT, calibration_error, overconfidence_rate
 from .normalize import normalize_name
+from .queue import NEW_ITEMS_PER_CONCEPT, build_today, prereq_ready
 
 ITEM_TYPES = ("mcq", "fix_wrong", "short")
 SPAN_MAX = 180
@@ -145,6 +147,8 @@ class ItemBank:
             getattr(settings, "study_item_dedup_similarity", DEDUP_SIMILARITY)
             or DEDUP_SIMILARITY
         )
+        self.daily_minutes = int(getattr(settings, "study_daily_minutes", 10) or 10)
+        self.new_per_day = int(getattr(settings, "study_new_per_day", 1) or 1)
 
     def generate_doc(self, doc_id: str, *, on: date | None = None) -> dict:
         if not doc_id or not self.doc_allowed(doc_id):
@@ -253,16 +257,80 @@ class ItemBank:
             rows.append(self._public_list_item(item))
         return rows
 
-    def due(self, on: date) -> list[dict]:
+    def due(
+        self,
+        on: date,
+        *,
+        minutes: int | None = None,
+        vacation: bool = False,
+    ) -> list[dict]:
+        reviews, fresh = self._queue_pools(on)
+        budget_minutes = self.daily_minutes if minutes is None else int(minutes)
+        if budget_minutes <= 0:
+            raise KBError("时间预算必须大于 0")
+        queued = build_today(
+            on=on,
+            reviews=reviews,
+            fresh=fresh,
+            budget_seconds=budget_minutes * 60,
+            vacation=vacation,
+        )
         rows = []
-        for item in self.store.due_formal(on):
-            if not self._item_visible(item):
-                continue
+        for item in queued:
             label = self.doc_label(item.get("source_doc_id") or "")
-            item = dict(item)
-            item["source_label"] = label.get("title") or item.get("source_doc_id") or ""
-            rows.append(_public_due(item))
+            public = dict(item)
+            public["source_label"] = label.get("title") or item.get("source_doc_id") or ""
+            rows.append(_public_due(public))
         return rows
+
+    def _queue_pools(self, on: date) -> tuple[list[dict], list[dict]]:
+        visible = [
+            item
+            for item in self.store.list_formal_with_reviews(status="active")
+            if self._item_visible(item)
+        ]
+        learned = {
+            row["concept_id"]: row
+            for row in self.store.list_learner_states()
+        }
+        mastery_by_concept = {
+            concept_id: float(row["mastery"]) for concept_id, row in learned.items()
+        }
+        reviews = []
+        unattempted: dict[str, list[dict]] = {}
+        for item in visible:
+            due = str(item.get("next_due") or "")
+            if due and due > on.isoformat():
+                continue
+            concept_ids = [str(value) for value in (item.get("concept_ids") or []) if str(value)]
+            started = int(item.get("attempts_n") or 0) > 0 or any(
+                concept_id in learned for concept_id in concept_ids
+            )
+            if started:
+                reviews.append(item)
+                continue
+            primary = concept_ids[0] if concept_ids else item["id"]
+            unattempted.setdefault(primary, []).append(item)
+        fresh = []
+        picked = 0
+        for concept_id in sorted(unattempted):
+            if picked >= self.new_per_day:
+                break
+            if concept_id in learned:
+                continue
+            if not prereq_ready(self._prereq_ids(concept_id), mastery_by_concept):
+                continue
+            items = sorted(unattempted[concept_id], key=lambda row: row["id"])
+            fresh.extend(items[:NEW_ITEMS_PER_CONCEPT])
+            picked += 1
+        return reviews, fresh
+
+    def _prereq_ids(self, concept_id: str) -> list[str]:
+        found = []
+        for edge in self.store.list_edges(src_id=concept_id):
+            if edge.get("type") == "prerequisite" and edge.get("dst_id"):
+                found.append(str(edge["dst_id"]))
+        return found
 
     def has_visible_formal(self) -> bool:
         return any(self._item_visible(item) for item in self.store.list_formal_items(status="active"))
@@ -302,6 +370,13 @@ class ItemBank:
                 }
             )
         total = len(visible)
+        visible_ids = {item["id"] for item in visible}
+        calibrated = []
+        for attempt in self.store.list_attempts():
+            if attempt["item_id"] not in visible_ids:
+                continue
+            if attempt.get("confidence") in (1, 2, 3):
+                calibrated.append((int(attempt["confidence"]), float(attempt["correct"])))
         return {
             "items": total,
             "exposures": exposures,
@@ -309,6 +384,8 @@ class ItemBank:
             "flag_rate": None if total == 0 else round(flagged_n / total, 4),
             "flag_pause": FLAG_PAUSE,
             "paused": self._paused(),
+            "calibration_error": calibration_error(calibrated),
+            "overconfidence": overconfidence_rate(calibrated),
             "detail": payload,
         }
 
@@ -603,6 +680,7 @@ def _public_due(item: dict) -> dict:
         "next_due": item.get("next_due") or "",
         "reps": int(item.get("reps") or 0),
         "lapses": int(item.get("lapses") or 0),
+        "concept_ids": list(item.get("concept_ids") or []),
     }
     options = list(item.get("options") or [])
     if item.get("type") == "mcq" and options:

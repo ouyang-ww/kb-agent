@@ -2,7 +2,8 @@
 
 v1 是硬编码复习：题目、作答、复习状态。作答不能从文档重建。
 v2 起增加概念、关系、mentions、参照系。这些是派生数据，可以按事件重放。
-v3 起正式题目补上概念、选项、评分点和出处定位。不建 learner_state，也不把原件全文写进这个库。
+v3 起正式题目补上概念、选项、评分点和出处定位。
+v4 起增加 learner_state 和题目难度。掌握度按概念，调度仍按题目。不把原件全文写进这个库。
 """
 
 from __future__ import annotations
@@ -19,6 +20,12 @@ from ..errors import KBError, NotFoundError
 from .calendar import shanghai_today
 from .cards import HARDCODED_CARDS, PROMPT_VERSION, is_correct
 from .grade import grade_item
+from .mastery import (
+    INITIAL_DIFFICULTY,
+    INITIAL_MASTERY,
+    update_difficulty,
+    update_mastery,
+)
 from .scheduler import DEFAULT_EASE, ReviewState, grade_for_outcome, schedule
 
 # 同一天再答，或到期日之前作答：尝试要留下，SM-2 不动。
@@ -164,6 +171,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_items_idem
   ON items(content_hash, prompt_version, type);
 """
 
+_SCHEMA_V4 = """
+CREATE TABLE IF NOT EXISTS learner_state (
+  concept_id   TEXT PRIMARY KEY,
+  mastery      REAL NOT NULL DEFAULT 0.3,
+  stability    REAL NOT NULL DEFAULT 1.0,
+  difficulty   REAL NOT NULL DEFAULT 0.5,
+  last_review  TEXT,
+  next_review  TEXT,
+  attempts_n   INTEGER NOT NULL DEFAULT 0,
+  updated_at   TEXT NOT NULL
+);
+"""
+
 _DUE_SQL = """
 SELECT i.id, i.type, i.stem, i.source_label, r.next_due, r.reps, r.lapses
 FROM items i
@@ -228,6 +248,13 @@ class StudyStore:
                 "INSERT INTO schema_version(version, applied_at) VALUES (3, ?)",
                 (_now(),),
             )
+            version = 3
+        if version < 4:
+            self._migrate_v4()
+            self._conn.execute(
+                "INSERT INTO schema_version(version, applied_at) VALUES (4, ?)",
+                (_now(),),
+            )
         self._conn.commit()
 
     def _migrate_v3(self) -> None:
@@ -246,6 +273,17 @@ class StudyStore:
             if name not in existing_attempts:
                 self._conn.execute(f"ALTER TABLE attempts ADD COLUMN {name} {decl}")
         self._conn.executescript(_SCHEMA_V3)
+
+    def _migrate_v4(self) -> None:
+        existing_items = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(items)").fetchall()
+        }
+        if "difficulty" not in existing_items:
+            self._conn.execute(
+                "ALTER TABLE items ADD COLUMN difficulty REAL NOT NULL DEFAULT 0.5"
+            )
+        self._conn.executescript(_SCHEMA_V4)
 
     def _seed_locked(self, on: date) -> None:
         """缺的硬编码题补上，并把第一次到期放在 on。已有行不动。"""
@@ -393,6 +431,14 @@ class StudyStore:
                         """,
                         (ease, interval_d, reps, lapses, next_due, stamp, key),
                     )
+                    if formal:
+                        self._apply_learning_locked(
+                            graded_item,
+                            correct=correct,
+                            on=on,
+                            interval_d=interval_d,
+                            stamp=stamp,
+                        )
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
@@ -423,6 +469,168 @@ class StudyStore:
                 return
             self._closed = True
             self._conn.close()
+
+    def get_learner_state(self, concept_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM learner_state WHERE concept_id = ?",
+                (concept_id,),
+            ).fetchone()
+        return None if row is None else _learner_row(row)
+
+    def list_learner_states(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM learner_state ORDER BY concept_id"
+            ).fetchall()
+        return [_learner_row(row) for row in rows]
+
+    def list_attempts(
+        self,
+        *,
+        item_id: str | None = None,
+        concept_id: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict]:
+        sql = """
+            SELECT a.id, a.item_id, a.ts, a.response, a.correct, a.confidence,
+                   a.grader, a.next_due, a.feedback, i.stem, i.concept_ids,
+                   i.source_doc_id, i.status
+            FROM attempts a
+            JOIN items i ON i.id = a.item_id
+            WHERE 1=1
+        """
+        params: list = []
+        if item_id is not None:
+            sql += " AND a.item_id = ?"
+            params.append(item_id)
+        sql += " ORDER BY a.ts DESC, a.id DESC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        found = []
+        for row in rows:
+            concept_ids = json.loads(row["concept_ids"] or "[]")
+            if concept_id is not None and concept_id not in concept_ids:
+                continue
+            found.append(
+                {
+                    "id": row["id"],
+                    "item_id": row["item_id"],
+                    "ts": row["ts"],
+                    "response": row["response"],
+                    "correct": float(row["correct"]),
+                    "confidence": row["confidence"],
+                    "grader": row["grader"],
+                    "next_due": row["next_due"],
+                    "feedback": row["feedback"] or "",
+                    "stem": row["stem"],
+                    "concept_ids": concept_ids,
+                    "source_doc_id": row["source_doc_id"] or "",
+                    "status": row["status"],
+                }
+            )
+            if limit is not None and len(found) >= limit:
+                break
+        return found
+
+    def _apply_learning_locked(
+        self,
+        item: dict,
+        *,
+        correct: float,
+        on: date,
+        interval_d: float,
+        stamp: str,
+    ) -> None:
+        concept_ids = [str(value) for value in (item.get("concept_ids") or []) if str(value)]
+        difficulty = float(item.get("difficulty") or INITIAL_DIFFICULTY)
+        masteries = []
+        pending = []
+        for concept_id in concept_ids:
+            state = self._ensure_learner_locked(concept_id, stamp)
+            masteries.append(float(state["mastery"]))
+            mastery = update_mastery(float(state["mastery"]), difficulty, correct)
+            pending.append((concept_id, mastery, int(state["attempts_n"]) + 1))
+        if concept_ids:
+            baseline = sum(masteries) / len(masteries)
+            new_difficulty = update_difficulty(baseline, difficulty, correct)
+            self._conn.execute(
+                "UPDATE items SET difficulty=? WHERE id=?",
+                (new_difficulty, item["id"]),
+            )
+        if self._should_retire_locked(item["id"], interval_d=interval_d):
+            self._conn.execute(
+                "UPDATE items SET status='retired' WHERE id=?",
+                (item["id"],),
+            )
+        for concept_id, mastery, attempts_n in pending:
+            next_review = self._concept_next_due_locked(concept_id)
+            self._conn.execute(
+                """
+                UPDATE learner_state
+                SET mastery=?, last_review=?, next_review=?, attempts_n=?, updated_at=?
+                WHERE concept_id=?
+                """,
+                (mastery, on.isoformat(), next_review, attempts_n, stamp, concept_id),
+            )
+
+    def _ensure_learner_locked(self, concept_id: str, stamp: str) -> dict:
+        row = self._conn.execute(
+            "SELECT * FROM learner_state WHERE concept_id = ?",
+            (concept_id,),
+        ).fetchone()
+        if row is not None:
+            return _learner_row(row)
+        self._conn.execute(
+            """
+            INSERT INTO learner_state(
+              concept_id, mastery, stability, difficulty, last_review,
+              next_review, attempts_n, updated_at
+            ) VALUES (?, ?, 1.0, ?, NULL, NULL, 0, ?)
+            """,
+            (concept_id, INITIAL_MASTERY, INITIAL_DIFFICULTY, stamp),
+        )
+        created = self._conn.execute(
+            "SELECT * FROM learner_state WHERE concept_id = ?",
+            (concept_id,),
+        ).fetchone()
+        return _learner_row(created)
+
+    def _concept_next_due_locked(self, concept_id: str) -> str | None:
+        rows = self._conn.execute(
+            """
+            SELECT i.concept_ids, r.next_due
+            FROM items i
+            JOIN reviews r ON r.item_id = i.id
+            WHERE i.status = 'active' AND IFNULL(i.source_doc_id, '') != ''
+            """
+        ).fetchall()
+        dues = []
+        for row in rows:
+            ids = json.loads(row["concept_ids"] or "[]")
+            if concept_id in ids and row["next_due"]:
+                dues.append(str(row["next_due"]))
+        return min(dues) if dues else None
+
+    def _should_retire_locked(self, item_id: str, *, interval_d: float) -> bool:
+        exposures = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM attempts WHERE item_id = ?",
+            (item_id,),
+        ).fetchone()
+        if int(exposures["n"] if exposures is not None else 0) >= 6:
+            return True
+        if float(interval_d) < 7:
+            return False
+        recent = self._conn.execute(
+            """
+            SELECT correct FROM attempts
+            WHERE item_id = ?
+            ORDER BY ts DESC, id DESC
+            LIMIT 3
+            """,
+            (item_id,),
+        ).fetchall()
+        return len(recent) == 3 and all(float(row["correct"]) >= 1.0 for row in recent)
 
     # ---- 概念（派生，可重放）----
     def find_concept(self, concept_id: str) -> dict | None:
@@ -963,6 +1171,36 @@ class StudyStore:
             item["next_due"] = row["next_due"]
             item["reps"] = int(row["reps"])
             item["lapses"] = int(row["lapses"])
+            item["difficulty"] = float(row["difficulty"] or INITIAL_DIFFICULTY) if "difficulty" in row.keys() else INITIAL_DIFFICULTY
+            found.append(item)
+        return found
+
+    def list_formal_with_reviews(self, *, status: str = "active") -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT i.*, r.next_due, r.reps, r.lapses, r.ease, r.interval_d
+                FROM items i
+                JOIN reviews r ON r.item_id = i.id
+                WHERE i.status = ?
+                  AND IFNULL(i.source_doc_id, '') != ''
+                ORDER BY r.next_due, i.id
+                """,
+                (status,),
+            ).fetchall()
+            attempt_rows = self._conn.execute(
+                "SELECT item_id, COUNT(*) AS n FROM attempts GROUP BY item_id"
+            ).fetchall()
+        attempts = {row["item_id"]: int(row["n"]) for row in attempt_rows}
+        found = []
+        for row in rows:
+            item = _formal_item(row)
+            item["next_due"] = row["next_due"]
+            item["reps"] = int(row["reps"])
+            item["lapses"] = int(row["lapses"])
+            item["ease"] = float(row["ease"])
+            item["interval_d"] = float(row["interval_d"])
+            item["attempts_n"] = attempts.get(item["id"], 0)
             found.append(item)
         return found
 
@@ -1154,6 +1392,20 @@ def _formal_item(row: sqlite3.Row) -> dict:
         "source_chunk_id": data.get("source_chunk_id") or "",
         "model": data.get("model") or "",
         "flagged": int(data.get("flagged") or 0),
+        "difficulty": float(data.get("difficulty") or INITIAL_DIFFICULTY),
+    }
+
+
+def _learner_row(row: sqlite3.Row) -> dict:
+    return {
+        "concept_id": row["concept_id"],
+        "mastery": float(row["mastery"]),
+        "stability": float(row["stability"]),
+        "difficulty": float(row["difficulty"]),
+        "last_review": row["last_review"],
+        "next_review": row["next_review"],
+        "attempts_n": int(row["attempts_n"]),
+        "updated_at": row["updated_at"],
     }
 
 

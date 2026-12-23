@@ -283,7 +283,8 @@ def test_concepts_have_provenance_and_disambiguate(kb):
     assert page["page_ref"] == f"concept_pages/{page['id']}.md"
     assert not page["page_ref"].startswith("/")
     stored = kb._open_study().store
-    assert "learner_state" not in stored.table_names()
+    assert "learner_state" in stored.table_names()
+    assert stored.list_learner_states() == []
     edges = stored.list_edges()
     assert any(edge["type"] == "prerequisite" and edge["evidence"] in "重排依赖检索增强生成" for edge in edges)
     assert all("/" not in edge["provenance"] or edge["provenance"].count("/") == 1 for edge in edges)

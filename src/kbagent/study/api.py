@@ -23,7 +23,13 @@ class StudyAPI:
         self._items = items
         self._items_enabled = items_enabled or (lambda: False)
 
-    def today(self, on: date | None = None) -> list[dict]:
+    def today(
+        self,
+        on: date | None = None,
+        *,
+        minutes: int | None = None,
+        vacation: bool = False,
+    ) -> list[dict]:
         if self._items_enabled() and self._items is not None:
             bank = self._items()
             if bank.has_visible_formal():
@@ -32,7 +38,7 @@ class StudyAPI:
                     from .calendar import shanghai_today
 
                     day = shanghai_today()
-                return bank.due(day)
+                return bank.due(day, minutes=minutes, vacation=vacation)
         return self._open().today(on=on)
 
     def answer(

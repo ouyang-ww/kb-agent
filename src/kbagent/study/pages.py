@@ -8,6 +8,8 @@ from pathlib import Path
 def render_page(concept: dict, *, mentions: list[dict], related_notes: list[dict], edges: list[dict]) -> str:
     mastery = concept.get("mastery")
     mastery_line = "尚无学习记录" if mastery is None else f"{float(mastery):.2f}"
+    last_review = concept.get("last_review") or "—"
+    next_review = concept.get("next_review") or "—"
     lines = [
         f"# {concept['name']}",
         "",
@@ -21,9 +23,28 @@ def render_page(concept: dict, *, mentions: list[dict], related_notes: list[dict
         "",
         mastery_line,
         "",
-        "## 出处",
+        f"最近复习：{last_review if mastery is not None else '—'}",
+        f"下次到期：{next_review if mastery is not None else '—'}",
+        "",
+        "## 最近作答",
         "",
     ]
+    evidence = list(concept.get("evidence") or [])
+    if mastery is None or not evidence:
+        lines.append("（无）" if mastery is None else "（尚无可见作答）")
+    else:
+        for row in evidence:
+            mark = "对" if float(row.get("correct") or 0) >= 1 else (
+                "部分" if float(row.get("correct") or 0) >= 0.5 else "错"
+            )
+            lines.append(
+                f"- {row.get('ts') or ''} [{row.get('item_id')}] {mark} {row.get('stem') or ''}"
+            )
+    lines.extend([
+        "",
+        "## 出处",
+        "",
+    ])
     if not mentions:
         lines.append("（无可见出处）")
     else:

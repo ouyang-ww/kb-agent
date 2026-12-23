@@ -96,6 +96,10 @@ class Settings(BaseSettings):
             raise ValueError("KB_STUDY_MAX_NEW_CONCEPTS_PER_DOC 必须大于 0")
         if int(self.study_items_per_doc) <= 0:
             raise ValueError("KB_STUDY_ITEMS_PER_DOC 必须大于 0")
+        if int(self.study_daily_minutes) <= 0:
+            raise ValueError("KB_STUDY_DAILY_MINUTES 必须大于 0")
+        if int(self.study_new_per_day) <= 0:
+            raise ValueError("KB_STUDY_NEW_PER_DAY 必须大于 0")
         if not 0.0 < float(self.study_item_dedup_similarity) <= 1.0:
             raise ValueError("KB_STUDY_ITEM_DEDUP_SIMILARITY 必须在 (0, 1] 内")
         return self
@@ -211,6 +215,8 @@ class Settings(BaseSettings):
     study_max_new_concepts_per_doc: int = 7
     study_items_per_doc: int = 4
     study_item_dedup_similarity: float = 0.92
+    study_daily_minutes: int = 10
+    study_new_per_day: int = 1
     default_scope: str = "default"
 
     # ---- 服务 ----

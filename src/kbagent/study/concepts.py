@@ -15,6 +15,7 @@ from .extract import (
     meaningful_ratio,
     resolve_extract_target,
 )
+from .mastery import EVIDENCE_LIMIT
 from .normalize import normalize_name
 from .outline import coverage_report, flatten_nodes, load_outline_file
 from .pages import remove_page, render_page, write_page
@@ -137,7 +138,7 @@ class ConceptIndex:
                 continue
             item = dict(concept)
             item["mentions"] = mentions
-            item["mastery"] = None
+            item["mastery"] = self._mastery_value(concept["id"])
             item["visible"] = True
             rows.append(item)
         return rows
@@ -147,6 +148,14 @@ class ConceptIndex:
         mentions = concept["mentions"]
         edges = self._visible_edges(concept["id"])
         related = _related_notes(mentions, edges, self)
+        state = self.store.get_learner_state(concept["id"])
+        evidence = self._recent_evidence(concept["id"])
+        mastery = None if state is None or int(state.get("attempts_n") or 0) == 0 else float(state["mastery"])
+        concept = dict(concept)
+        concept["mastery"] = mastery
+        concept["last_review"] = None if state is None else state.get("last_review")
+        concept["next_review"] = None if state is None else state.get("next_review")
+        concept["evidence"] = evidence
         body = render_page(
             concept,
             mentions=mentions,
@@ -160,7 +169,10 @@ class ConceptIndex:
             "definition": concept["definition"],
             "aliases": concept["aliases"],
             "domain": concept["domain"],
-            "mastery": None,
+            "mastery": mastery,
+            "last_review": concept.get("last_review"),
+            "next_review": concept.get("next_review"),
+            "evidence": evidence,
             "mentions": [_public_mention(item) for item in mentions],
             "related_notes": related,
             "edges": edges,
@@ -254,8 +266,38 @@ class ConceptIndex:
         if domain and not nodes:
             raise NotFoundError("参照系不存在")
         concepts = self.list_visible()
-        report = coverage_report(nodes, concepts, mastery_by_concept={})
+        mastery_by_concept = {row["id"]: row.get("mastery") for row in concepts}
+        report = coverage_report(nodes, concepts, mastery_by_concept=mastery_by_concept)
         return report
+
+    def _mastery_value(self, concept_id: str) -> float | None:
+        state = self.store.get_learner_state(concept_id)
+        if state is None or int(state.get("attempts_n") or 0) == 0:
+            return None
+        return float(state["mastery"])
+
+    def _recent_evidence(self, concept_id: str) -> list[dict]:
+        visible_ids = {row["id"] for row in self.list_visible()}
+        found = []
+        for attempt in self.store.list_attempts(concept_id=concept_id):
+            doc_id = str(attempt.get("source_doc_id") or "")
+            if not doc_id or not self.doc_allowed(doc_id):
+                continue
+            concept_ids = [str(value) for value in (attempt.get("concept_ids") or [])]
+            if any(item not in visible_ids for item in concept_ids):
+                continue
+            found.append(
+                {
+                    "item_id": attempt["item_id"],
+                    "ts": attempt["ts"],
+                    "correct": attempt["correct"],
+                    "confidence": attempt.get("confidence"),
+                    "stem": attempt.get("stem") or "",
+                }
+            )
+            if len(found) >= EVIDENCE_LIMIT:
+                break
+        return found
 
     def _visible_mentions(self, concept_id: str) -> list[dict]:
         found = []
